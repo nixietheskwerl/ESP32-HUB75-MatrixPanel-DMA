@@ -594,11 +594,11 @@ public:
 
 protected:
     Bus_Parallel16 dma_bus;
+	frameStruct *fb = nullptr;
 
 private:
     HUB75_I2S_CFG m_cfg;
     frameStruct frame_buffer[2];
-    frameStruct *fb = nullptr;
 
     volatile int back_buffer_id = 0;      
     int brightness = 128;        
