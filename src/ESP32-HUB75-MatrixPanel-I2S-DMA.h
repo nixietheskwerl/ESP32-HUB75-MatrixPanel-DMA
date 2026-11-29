@@ -594,18 +594,17 @@ public:
 
 protected:
     Bus_Parallel16 dma_bus;
-	frameStruct *fb = nullptr;
-
-private:
     HUB75_I2S_CFG m_cfg;
     frameStruct frame_buffer[2];
-
+    frameStruct *fb = nullptr;
     volatile int back_buffer_id = 0;      
+    uint16_t PIXELS_PER_ROW = m_cfg.mx_width * m_cfg.chain_length;      
+    uint8_t ROWS_PER_FRAME = m_cfg.mx_height / MATRIX_ROWS_IN_PARALLEL; 
+
+private:
     int brightness = 128;        
     int lsbMsbTransitionBit = 0; 
 
-    uint16_t PIXELS_PER_ROW = m_cfg.mx_width * m_cfg.chain_length;      
-    uint8_t ROWS_PER_FRAME = m_cfg.mx_height / MATRIX_ROWS_IN_PARALLEL; 
     uint8_t MASK_OFFSET = 16 - m_cfg.getPixelColorDepthBits();
 
     bool initialized = false;
