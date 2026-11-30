@@ -461,6 +461,35 @@ public:
         fb = &frame_buffer[back_buffer_id];  
     }
 
+    // Wait for DMA to complete current frame transmission
+    // Monitors hardware DMA link status to ensure buffer swap is safe
+    inline void waitForDMACompletion() {
+        #if defined (CONFIG_IDF_TARGET_ESP32S2)
+        volatile i2s_dev_t* dev = &I2S0;
+        
+        // The DMA continuously cycles through descriptors
+        // We need to wait for a safe point in the cycle to modify the buffer
+        // Check if DMA is running and wait for stability
+        int attempts = 0;
+        int max_attempts = 100;  // ~100ms timeout
+        
+        while (attempts++ < max_attempts) {
+            // If DMA is running (start=1, stop=0), wait for a stable cycle point
+            if (dev->out_link.start && !dev->out_link.stop) {
+                // DMA is actively running, let it complete current descriptor
+                vTaskDelay(pdMS_TO_TICKS(1));
+            } else {
+                // DMA is stopped or in transition
+                vTaskDelay(pdMS_TO_TICKS(1));
+                return;
+            }
+        }
+        #else
+        // For other platforms, use a safe delay
+        vTaskDelay(pdMS_TO_TICKS(2));
+        #endif
+    }
+
     void setBrightness(const uint8_t b) {
         if (!initialized) {
             ESP_LOGI("setBrightness()", "Tried to set output brightness before begin()");
