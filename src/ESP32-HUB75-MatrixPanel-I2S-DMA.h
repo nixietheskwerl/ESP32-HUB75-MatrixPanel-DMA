@@ -1,696 +1,568 @@
-#ifndef _ESP32_RGB_64_32_MATRIX_PANEL_I2S_DMA
-#define _ESP32_RGB_64_32_MATRIX_PANEL_I2S_DMA
+#ifndef _ESP32_VIRTUAL_MATRIX_PANEL_I2S_DMA
+#define _ESP32_VIRTUAL_MATRIX_PANEL_I2S_DMA
 
-/***************************************************************************************/
-/* Core ESP32 hardware / IDF includes                                                  */
-#include <vector>
-#include <memory>
-#include <algorithm>
-#include <driver/gpio.h>
-#include <esp_err.h>
-#include <esp_log.h>
-#include "esp_attr.h"
-#include "esp_heap_caps.h"
+/*******************************************************************
+    Class contributed by Brian Lough, and expanded by Faptastic.
 
-// #include <Arduino.h>
-#include "platforms/platform_detect.hpp"
+    Originally designed to allow CHAINING of panels together to create
+    a 'bigger' display of panels. i.e. Chaining 4 panels into a 2x2
+    grid.
 
-/***************************************************************************************/
-// MATRIX_WIDTH and MATRIX_HEIGHT are legacy defines that were originally intended
-// to specify individual panel dimensions. However, in many external projects, 
-// these defines specify the entire chained matrix size instead.
-//
-// To prevent macro name collisions while maintaining backward compatibility,
-// default aliases are provided unless NEW_MATRIXPANEL_API is defined before including.
-// Reference: https://github.com/marcmerlin/FastLED_ESP32-HUB75-MatrixPanel_FrameBuffer_GFX/
-#ifndef NEW_MATRIXPANEL_API
-#ifdef MATRIX_WIDTH
-#define RGB_PANEL_WIDTH MATRIX_WIDTH
-#endif
-#ifdef MATRIX_HEIGHT
-#define RGB_PANEL_HEIGHT MATRIX_HEIGHT
-#endif
-#endif
+    However, the function of this class has expanded now to also manage
+    the output for
 
+    1) TWO scan panels = Two rows updated in parallel.
+        * 64px high panel =  sometimes referred to as 1/32 scan
+        * 32px high panel =  sometimes referred to as 1/16 scan
+        * 16px high panel =  sometimes referred to as 1/8 scan
+
+    2) FOUR scan panels = Four rows updated in parallel
+        * 32px high panel = sometimes referred to as 1/8 scan
+        * 16px high panel = sometimes referred to as 1/4 scan
+
+    YouTube: https://www.youtube.com/brianlough
+    Tindie: https://www.tindie.com/stores/brianlough/
+    Twitter: https://twitter.com/witnessmenow
+ *******************************************************************/
+
+#include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
 #ifdef USE_GFX_LITE
-  // Slimmed version of Adafruit GFX + FastLED: https://github.com/mrcodetastic/GFX_Lite
-  #include "GFX_Lite.h" 
-  #define _HUB75_GFX_OVERRIDE override
+// Slimmed version of Adafruit GFX + FastLED: https://github.com/mrcodetastic/GFX_Lite
+    #include "GFX_Lite.h"
+    #include <Fonts/FreeSansBold12pt7b.h>
 #elif !defined NO_GFX
-  #include "Adafruit_GFX.h" // Adafruit class with graphics utilities
-  #define _HUB75_GFX_OVERRIDE override
-#else
-  #define _HUB75_GFX_OVERRIDE
+    #include "Adafruit_GFX.h" // Adafruit class with all the other stuff
+    #include <Fonts/FreeSansBold12pt7b.h>
 #endif
 
-/*******************************************************************************************
- * COMPILE-TIME OPTIONS - MUST BE PROVIDED as part of PlatformIO project build_flags.      *
- * Changing these values within this scope alone will not persist across compilation.      *
- *******************************************************************************************/
-/* Do NOT build additional methods optimized for fast drawing (e.g. drawFastHLine, drawFastVLine) */
-// #define NO_FAST_FUNCTIONS
+#pragma message("Feel free to try using VirtualMatrixPanel_T instead (include 'ESP32-HUB75-VirtualMatrixPanel_T.hpp'), as it is newer, or feel free to keep using VirtualMatrixPanel.")
 
-// #define NO_CIE1931
+struct VirtualCoords
+{
+    int16_t x;
+    int16_t y;
+    int16_t virt_row; // chain of panels row
+    int16_t virt_col; // chain of panels col
 
-/* Physical / Chained HUB75 RGB panel pixel WIDTH and HEIGHT.
- *
- * Tested with 64x32 and 64x64 RGB panels. To chain two or more horizontally 
- * (e.g., creating a 128x32 panel), link via ribbon cable and set CHAIN_LENGTH to '2'.
- *
- * For a 64x64 panel, set RGB_PANEL_HEIGHT to '64' and allocate an E_PIN.
- * Memory permitting based on sketch hardware usage.
- */
-#ifndef RGB_PANEL_WIDTH
-#define RGB_PANEL_WIDTH 64 // Single panel width in pixels
-#endif
-
-#ifndef RGB_PANEL_HEIGHT
-#define RGB_PANEL_HEIGHT 32 // Set to 64 if using a 64px high panel with E_PIN
-#endif
-
-#ifndef CHAIN_LENGTH
-#define CHAIN_LENGTH 1 // Number of modules chained (e.g., 4 panels = 256px virtual matrix)
-#endif
-
-// Note: A uint16_t is used for parallel transmission to the HUB75 interface, but
-//       as only 14 physical output wires/bits are mapped, 2 bits remain unused.
-
-/***************************************************************************************/
-/* Hardware definitions - modifying these requires altering lower-level library logic. */
-
-// Check for legacy parallel row configuration
-#ifdef MATRIX_ROWS_IN_PARALLEL
-#pragma message "MATRIX_ROWS_IN_PARALLEL should not be manually set. Resetting to default."
-#undef MATRIX_ROWS_IN_PARALLEL
-#endif
-#define MATRIX_ROWS_IN_PARALLEL 2
-
-// 8 bits per RGB color channel = 24 bits/pixel.
-// Can be adjusted to balance color depth and DMA RAM footprint.
-#ifdef PIXEL_COLOUR_DEPTH_BITS
-#define PIXEL_COLOR_DEPTH_BITS PIXEL_COLOUR_DEPTH_BITS
-#endif
-
-// Backward compatibility fallbacks
-#ifdef PIXEL_COLOR_DEPTH_BITS
-#define PIXEL_COLOR_DEPTH_BITS_DEFAULT PIXEL_COLOR_DEPTH_BITS
-#else
-#define PIXEL_COLOR_DEPTH_BITS_DEFAULT 8
-#endif
-
-#define PIXEL_COLOR_DEPTH_BITS_MAX 12
-
-/***************************************************************************************/
-/* Internal data bitmasks and layout offsets                                           */
-using ESP32_I2S_DMA_STORAGE_TYPE = uint16_t; // DMA outputs one uint16_t word per clock pulse
-constexpr uint8_t CLKS_DURING_LATCH = 0;     // Reserved for future timing adjustments
-
-// Panel Upper Half RGB offsets
-constexpr uint16_t BITS_RGB1_OFFSET = 0; 
-constexpr uint16_t BIT_R1 = (1 << 0);
-constexpr uint16_t BIT_G1 = (1 << 1);
-constexpr uint16_t BIT_B1 = (1 << 2);
-
-// Panel Lower Half RGB offsets
-constexpr uint16_t BITS_RGB2_OFFSET = 3; 
-constexpr uint16_t BIT_R2 = (1 << 3);
-constexpr uint16_t BIT_G2 = (1 << 4);
-constexpr uint16_t BIT_B2 = (1 << 5);
-
-// Panel Control Signals
-constexpr uint16_t BIT_LAT = (1 << 6);
-constexpr uint16_t BIT_OE  = (1 << 7);
-
-// Panel Address Pins (A, B, C, D, E)
-constexpr uint16_t BITS_ADDR_OFFSET = 8; 
-constexpr uint16_t BIT_A = (1 << 8);
-constexpr uint16_t BIT_B = (1 << 9);
-constexpr uint16_t BIT_C = (1 << 10);
-constexpr uint16_t BIT_D = (1 << 11);
-constexpr uint16_t BIT_E = (1 << 12);
-
-// Pre-calculated Bitmasks for fast pixel update operations
-constexpr uint16_t BITMASK_RGB1_CLEAR  = 0xFFF8; // Inverted bitmask clearing R1G1B1
-constexpr uint16_t BITMASK_RGB2_CLEAR  = 0xFFC7; // Inverted bitmask clearing R2G2B2
-constexpr uint16_t BITMASK_RGB12_CLEAR = 0xFFC0; // Inverted bitmask clearing R1G1B1R2G2B2
-constexpr uint16_t BITMASK_CTRL_CLEAR  = 0xE03F; // Inverted bitmask clearing control signals (ABCDE, LAT, OE)
-constexpr uint16_t BITMASK_OE_CLEAR    = 0xFF7F; // Inverted bitmask clearing Output Enable (OE)
-
-// Output Enable (OE) blanking duration around LAT signal pulses
-constexpr uint8_t DEFAULT_LAT_BLANKING = 2;
-constexpr uint8_t MAX_LAT_BLANKING = 8;
-
-/***************************************************************************************/
-// Validate legacy compile-time PIXEL_COLOR_DEPTH_BITS override if provided.
-// When defined, it sets PIXEL_COLOR_DEPTH_BITS_DEFAULT for HUB75_I2S_CFG;
-// the active color depth can still be overridden at runtime via setPixelColorDepthBits().
-#ifdef PIXEL_COLOR_DEPTH_BITS
-#if PIXEL_COLOR_DEPTH_BITS > PIXEL_COLOR_DEPTH_BITS_MAX
-    #error "Pixel color depth bits cannot be greater than 12."
-#elif PIXEL_COLOR_DEPTH_BITS < 2 
-    #error "Pixel color depth bits cannot be less than 2."
-#endif
-#endif
-
-/***************************************************************************************/
-
-/**
- * Custom memory deleter for ESP32 heap capabilities (e.g. DMA, SPIRAM).
- */
-struct HeapCapsDeleter {
-    void operator()(void* ptr) const {
-        if (ptr) {
-            heap_caps_free(ptr);
-        }
-    }
-};
-
-template <typename T>
-using dma_unique_ptr = std::unique_ptr<T[], HeapCapsDeleter>;
-
-
-/** 
- * @struct rowBitStruct
- * @brief Raw DMA data structure driving TWO full pixel rows across chained modules.
- *
- * @var width Width of the row in pixels
- * @var colour_depth Bit depth layers (copies of each row per color bitplane)
- * @var data Pointer to DMA memory array holding pixel color payload
- * 
- * @note Memory alignment varies by target device and configuration:
- * - ESP32-S3 with SPIRAM: Word-aligned block allocated in SPIRAM
- * - Default targets: Allocated in DMA-capable internal RAM
- */
-struct rowBitStruct {
-    const size_t width;
-    const uint8_t colour_depth;
-    dma_unique_ptr<ESP32_I2S_DMA_STORAGE_TYPE> data;
-
-    /** 
-     * @brief Calculates DMA row data array memory requirements in bytes.
-     * @param single_color_depth If true, returns size for 1 bitplane layer; if false, for all layers.
-     */
-    [[nodiscard]] size_t getColorDepthSize(bool single_color_depth) const noexcept {
-        int _cdepth = single_color_depth ? 1 : colour_depth;
-        return width * _cdepth * sizeof(ESP32_I2S_DMA_STORAGE_TYPE);
-    }
-
-    /** 
-     * @brief Returns a pointer to the row data vector starting at pixel[0] for a specific color bitplane depth.
-     */
-    [[nodiscard]] inline ESP32_I2S_DMA_STORAGE_TYPE* getDataPtr(const uint8_t depth = 0) const noexcept { 
-        return &(data[depth * width]); 
-    }
-
-    // Constructor: Allocates DMA-capable memory block for struct storage
-    rowBitStruct(const size_t _width, const uint8_t _depth) 
-        : width(_width), colour_depth(_depth), data(nullptr)
+    VirtualCoords() : x(0), y(0)
     {
-        size_t bytes = getColorDepthSize(false);
-#if defined(SPIRAM_DMA_BUFFER)
-        auto* raw_ptr = static_cast<ESP32_I2S_DMA_STORAGE_TYPE*>(
-            heap_caps_aligned_alloc(64, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-#else
-        auto* raw_ptr = static_cast<ESP32_I2S_DMA_STORAGE_TYPE*>(
-            heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
-#endif
-        data.reset(raw_ptr);
     }
-
-    ~rowBitStruct() = default;
-
-    // Explicit non-copyable semantic contract (Rule of Five)
-    rowBitStruct(const rowBitStruct&) = delete;
-    rowBitStruct& operator=(const rowBitStruct&) = delete;
-
-    rowBitStruct(rowBitStruct&&) noexcept = default;
-    rowBitStruct& operator=(rowBitStruct&&) noexcept = default;
 };
 
-/**
- * @struct frameStruct
- * @brief Holds full-frame data across parallel sub-rows.
- *
- * @note Managed row-by-row via individual rowBits pointers.
- */
-struct frameStruct {
-    uint8_t rows = 0; // Active row count in current frame
-    std::vector<std::unique_ptr<rowBitStruct>> rowBits;
+enum PANEL_SCAN_RATE
+{
+    NORMAL_TWO_SCAN,
+    NORMAL_ONE_SIXTEEN, // treated as the same
+    FOUR_SCAN_32PX_HIGH,
+    FOUR_SCAN_16PX_HIGH,
+    FOUR_SCAN_64PX_HIGH,
+    FOUR_SCAN_64PX_HIGH_16S, // 64px high, 1/16 scan ("16S") panels with four 16-row blocks
+    FOUR_SCAN_40PX_HIGH
 };
 
-/***************************************************************************************/
-
-/** 
- * @struct HUB75_I2S_CFG
- * @brief Configuration parameter structure for HUB75 I2S initialization.
- */
-struct HUB75_I2S_CFG {
-
-    // Standard unscoped enums for 100% backward compatibility with legacy user sketches
-    enum shift_driver {
-        SHIFTREG = 0,
-        FM6124,
-        FM6126A,
-        ICN2038S,
-        MBI5124,
-        DP3246
-    };
-
-    enum line_driver {
-        TYPE138 = 0,    
-        TYPE595,        
-        TYPE_DIRECT,    
-        SM5266P,        
-        SM5368 = TYPE595
-    };
-
-    enum clk_speed {
-        HZ_8M = 8000000,
-        HZ_10M = 10000000,
-        HZ_15M = 16000000, 
-        HZ_16M = 16000000,
-        HZ_20M = 20000000 
-    };
-
-    uint16_t mx_width;       
-    uint16_t mx_height;      
-    uint16_t chain_length;   
-
-    struct i2s_pins {
-        int8_t r1, g1, b1, r2, g2, b2, a, b, c, d, e, lat, oe, clk;
-    } gpio;
-
-    shift_driver driver;
-    line_driver line_decoder;
-    bool double_buff;
-    clk_speed i2sspeed;
-    uint8_t latch_blanking;
-
-    bool clkphase;
-    uint16_t min_refresh_rate;
-
-    HUB75_I2S_CFG(
-        uint16_t _w = RGB_PANEL_WIDTH,
-        uint16_t _h = RGB_PANEL_HEIGHT,
-        uint16_t _chain = CHAIN_LENGTH,
-        i2s_pins _pinmap = {
-            R1_PIN_DEFAULT, G1_PIN_DEFAULT, B1_PIN_DEFAULT, 
-            R2_PIN_DEFAULT, G2_PIN_DEFAULT, B2_PIN_DEFAULT,
-            A_PIN_DEFAULT, B_PIN_DEFAULT, C_PIN_DEFAULT, 
-            D_PIN_DEFAULT, E_PIN_DEFAULT,
-            LAT_PIN_DEFAULT, OE_PIN_DEFAULT, CLK_PIN_DEFAULT},
-        shift_driver _drv = SHIFTREG, 
-        line_driver _line_drv = TYPE138,
-        bool _dbuff = false, 
-        clk_speed _i2sspeed = HZ_10M,
-        uint8_t _latblk = 0, // 0 = Auto-calculate based on clock speed
-        bool _clockphase = true, 
-        uint16_t _min_refresh_rate = 60, 
-        uint8_t _pixel_color_depth_bits = PIXEL_COLOR_DEPTH_BITS_DEFAULT) 
-        : mx_width(_w), mx_height(_h), chain_length(_chain), gpio(_pinmap), driver(_drv), 
-          line_decoder(_line_drv), double_buff(_dbuff), i2sspeed(_i2sspeed), 
-          clkphase(_clockphase), min_refresh_rate(_min_refresh_rate)
-    {
-        // Auto-calculate conservative latch blanking margin if left at 0
-        if (_latblk == 0) {
-            latch_blanking = (static_cast<uint32_t>(i2sspeed) > 10000000UL) ? 8 : 4;
-        } else {
-            latch_blanking = std::max(static_cast<uint8_t>(1), std::min(_latblk, MAX_LAT_BLANKING));
-        }
-
-        setPixelColorDepthBits(_pixel_color_depth_bits);
-    }
-
-    void setPixelColorDepthBits(uint8_t _pixel_color_depth_bits) {
-        if (_pixel_color_depth_bits > PIXEL_COLOR_DEPTH_BITS_MAX || _pixel_color_depth_bits < 2) {
-            pixel_color_depth_bits = (_pixel_color_depth_bits > PIXEL_COLOR_DEPTH_BITS_MAX) ? PIXEL_COLOR_DEPTH_BITS_MAX : 2;
-            ESP_LOGW("HUB75_I2S_CFG", "Invalid pixel_color_depth_bits (%d): choosing nearest valid %d", 
-                     _pixel_color_depth_bits, pixel_color_depth_bits);
-        } else {
-            pixel_color_depth_bits = _pixel_color_depth_bits;
-        }
-    }
-
-    [[nodiscard]] uint8_t getPixelColorDepthBits() const noexcept {
-        return pixel_color_depth_bits;
-    }
-
-private:
-    uint8_t pixel_color_depth_bits;
+// Chaining approach... From the perspective of the DISPLAY / LED side of the chain of panels.
+enum PANEL_CHAIN_TYPE
+{
+    CHAIN_NONE,
+    CHAIN_TOP_LEFT_DOWN,
+    CHAIN_TOP_RIGHT_DOWN,
+    CHAIN_BOTTOM_LEFT_UP,
+    CHAIN_BOTTOM_RIGHT_UP,
+    CHAIN_TOP_LEFT_DOWN_ZZ, /// ZigZag chaining. Might need a big ass cable to do this, all panels right way up.
+    CHAIN_TOP_RIGHT_DOWN_ZZ,
+    CHAIN_BOTTOM_RIGHT_UP_ZZ,
+    CHAIN_BOTTOM_LEFT_UP_ZZ
 };
 
 
+
+//[[deprecated("VirtualMatrixPanel is depreciated. Please include 'ESP32-VirtualMatrixPanel_T.hpp' and use VirtualMatrixPanel_T instead. Refer to the documentation and VirtualMatrixPanel.ino example.")]]
 #ifdef USE_GFX_LITE
-class MatrixPanel_I2S_DMA : public GFX
+class VirtualMatrixPanel : public GFX
 #elif !defined NO_GFX
-class MatrixPanel_I2S_DMA : public Adafruit_GFX
+class VirtualMatrixPanel : public Adafruit_GFX
 #else
-class MatrixPanel_I2S_DMA
+class VirtualMatrixPanel
 #endif
 {
-public:
-    MatrixPanel_I2S_DMA()
-#ifdef USE_GFX_LITE
-        : GFX(RGB_PANEL_WIDTH, RGB_PANEL_HEIGHT)
-#elif !defined NO_GFX
-        : Adafruit_GFX(RGB_PANEL_WIDTH, RGB_PANEL_HEIGHT)
-#endif
-    {}
 
-    MatrixPanel_I2S_DMA(const HUB75_I2S_CFG &opts)
+public:
+    VirtualMatrixPanel(MatrixPanel_I2S_DMA &disp, int _vmodule_rows, int _vmodule_cols, int _panelResX, int _panelResY, PANEL_CHAIN_TYPE _panel_chain_type = CHAIN_NONE)
 #ifdef USE_GFX_LITE
-        : GFX(opts.mx_width * opts.chain_length, opts.mx_height)
+        : GFX(_vmodule_cols * _panelResX, _vmodule_rows * _panelResY)
 #elif !defined NO_GFX
-        : Adafruit_GFX(opts.mx_width * opts.chain_length, opts.mx_height)
+        : Adafruit_GFX(_vmodule_cols * _panelResX, _vmodule_rows * _panelResY)
 #endif
     {
-        setCfg(opts);
+        this->display = &disp;
+
+        panel_chain_type = _panel_chain_type;
+
+        panelResX = _panelResX;
+        panelResY = _panelResY;
+        panel_pixel_base = _panelResX;
+
+        vmodule_rows = _vmodule_rows;
+        vmodule_cols = _vmodule_cols;
+
+        virtualResX = vmodule_cols * _panelResX;
+        virtualResY = vmodule_rows * _panelResY;
+
+	_virtualResX = virtualResX;
+	_virtualResY = virtualResY;
+	    
+        dmaResX = panelResX * vmodule_rows * vmodule_cols - 1;
+
+        /* Virtual Display width() and height() will return a real-world value. For example:
+         * Virtual Display width: 128
+         * Virtual Display height: 64
+         *
+         * So, not values that at 0 to X-1
+         */
+
+        coords.x = coords.y = -1; // By default use an invalid co-ordinates that will be rejected by updateMatrixDMABuffer
     }
 
-    bool begin();
-    virtual ~MatrixPanel_I2S_DMA() {
-        dma_bus.release();
-    }
-
-    bool begin(int r1, int g1 = G1_PIN_DEFAULT, int b1 = B1_PIN_DEFAULT, int r2 = R2_PIN_DEFAULT, int g2 = G2_PIN_DEFAULT, int b2 = B2_PIN_DEFAULT, int a = A_PIN_DEFAULT, int b = B_PIN_DEFAULT, int c = C_PIN_DEFAULT, int d = D_PIN_DEFAULT, int e = E_PIN_DEFAULT, int lat = LAT_PIN_DEFAULT, int oe = OE_PIN_DEFAULT, int clk = CLK_PIN_DEFAULT);
-    bool begin(const HUB75_I2S_CFG &cfg);
-
-    // Adafruit GFX API draw methods
-    virtual void drawPixel(int16_t x, int16_t y, uint16_t color) ;
-    virtual void fillScreen(uint16_t color) ;
-
-    inline void clearScreen() { updateMatrixDMABuffer(0, 0, 0); }
-
-#ifndef NO_FAST_FUNCTIONS
-    virtual void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color)  {
-        uint8_t r, g, b;
-        color565to888(color, r, g, b);
-        int16_t w = 1;
-        transform(x, y, w, h);
-        if (h > w) vlineDMA(x, y, h, r, g, b);
-        else hlineDMA(x, y, w, r, g, b);
-    }
-
-    virtual inline void drawFastVLine(int16_t x, int16_t y, int16_t h, uint8_t r, uint8_t g, uint8_t b) {
-        int16_t w = 1;
-        transform(x, y, w, h);
-        if (h > w) vlineDMA(x, y, h, r, g, b);
-        else hlineDMA(x, y, w, r, g, b);
-    }
-
-    virtual void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color)  {
-        uint8_t r, g, b;
-        color565to888(color, r, g, b);
-        int16_t h = 1;
-        transform(x, y, w, h);
-        if (h > w) vlineDMA(x, y, h, r, g, b);
-        else hlineDMA(x, y, w, r, g, b);
-    }
-
-    virtual inline void drawFastHLine(int16_t x, int16_t y, int16_t w, uint8_t r, uint8_t g, uint8_t b) {
-        int16_t h = 1;
-        transform(x, y, w, h);
-        if (h > w) vlineDMA(x, y, h, r, g, b);
-        else hlineDMA(x, y, w, r, g, b);
-    }
-
-    virtual void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) _HUB75_GFX_OVERRIDE {
-        uint8_t r, g, b;
-        color565to888(color, r, g, b);
-        transform(x, y, w, h);
-        fillRectDMA(x, y, w, h, r, g, b);
-    }
-
-    virtual inline void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint8_t r, uint8_t g, uint8_t b) {
-        transform(x, y, w, h);
-        fillRectDMA(x, y, w, h, r, g, b);
-    }
-#endif
-
-    void fillScreenRGB888(uint8_t r, uint8_t g, uint8_t b);
+    // equivalent methods of the matrix library so it can be just swapped out.
+    void drawPixel(int16_t x, int16_t y, uint16_t color);   // overwrite adafruit implementation
+    void fillScreen(uint16_t color); 			// overwrite adafruit implementation
+    void setRotation(uint8_t rotate); 				// overwrite adafruit implementation
+    
+	void fillScreenRGB888(uint8_t r, uint8_t g, uint8_t b);
+    void clearScreen() { display->clearScreen(); }
     void drawPixelRGB888(int16_t x, int16_t y, uint8_t r, uint8_t g, uint8_t b);
 
 #ifdef USE_GFX_LITE
+    // 24bpp FASTLED CRGB colour struct support
     void fillScreen(CRGB color);
     void drawPixel(int16_t x, int16_t y, CRGB color);
 #endif
 
 #ifdef NO_GFX
-    [[nodiscard]] inline int16_t width() const noexcept { return m_cfg.mx_width * m_cfg.chain_length; }
-    [[nodiscard]] inline int16_t height() const noexcept { return m_cfg.mx_height; }
+    inline uint16_t width() const { return _virtualResX; }
+    inline uint16_t height() const { return _virtualResY; }
 #endif
 
-    void drawIcon(int *ico, int16_t x, int16_t y, int16_t cols, int16_t rows);
+    uint16_t color444(uint8_t r, uint8_t g, uint8_t b) { return display->color444(r, g, b); }
+    uint16_t color565(uint8_t r, uint8_t g, uint8_t b) { return display->color565(r, g, b); }
 
-    static uint16_t color444(uint8_t r, uint8_t g, uint8_t b) { return color565(r * 17, g * 17, b * 17); }
-    static uint16_t color565(uint8_t r, uint8_t g, uint8_t b); 
-    static void color565to888(const uint16_t color, uint8_t &r, uint8_t &g, uint8_t &b);
+    void flipDMABuffer() { display->flipDMABuffer(); }
+    void drawDisplayTest();
 
-    // Drawing and flipping must have a single task owner. On ESP32-S3 a running
-    // flip blocks until the old framebuffer is no longer referenced by GDMA;
-    // only then may it become the draw buffer. Other backends retain their own
-    // handover semantics. Do not call from an ISR.
-    inline void flipDMABuffer() {
-        if (!m_cfg.double_buff) {
-			ESP_LOGW("MatrixPanel_I2S_DMA", "Requested buffer change, but double buffering not enabled.");     
-			return;
-		}
-        flushFrameBufferCache(fb);
-        dma_bus.set_dma_output_buffer(back_buffer_id);
-        back_buffer_id = back_buffer_id ^ 1;
-        fb = &frame_buffer[back_buffer_id];  
+    void setPhysicalPanelScanRate(PANEL_SCAN_RATE rate);
+    void setPhysicalPanelScanRate(PANEL_SCAN_RATE rate, uint8_t pixel_base);
+	void setZoomFactor(int scale);
+
+    virtual VirtualCoords getCoords(int16_t x, int16_t y);
+    VirtualCoords coords;
+    uint8_t panelResX;
+    uint8_t panelResY;
+    uint8_t panel_pixel_base;
+
+private:
+    MatrixPanel_I2S_DMA *display;
+
+    PANEL_CHAIN_TYPE panel_chain_type;
+    PANEL_SCAN_RATE panel_scan_rate = NORMAL_TWO_SCAN;
+
+    uint16_t virtualResX;	///< Display width as combination of panels
+    uint16_t virtualResY;	///< Display height as combination of panels
+
+
+	uint16_t _virtualResX;       ///< Display width as modified by current rotation
+	uint16_t _virtualResY;       ///< Display height as modified by current rotation
+
+    uint8_t vmodule_rows;
+    uint8_t vmodule_cols;
+
+    uint16_t dmaResX; // The width of the chain in pixels (as the DMA engine sees it)
+
+    int _rotate = 0;
+	
+	int _scale_factor = 0;
+
+}; // end Class header
+
+/**
+ * Calculate virtual->real co-ordinate mapping to underlying single chain of panels connected to ESP32.
+ * Updates the private class member variable 'coords', so no need to use the return value.
+ * Not thread safe, but not a concern for ESP32 sketch anyway... I think.
+ */
+inline VirtualCoords VirtualMatrixPanel::getCoords(int16_t virt_x, int16_t virt_y)
+{
+	
+#if !defined NO_GFX
+	// I don't give any support if Adafruit GFX isn't being used.
+	
+    if (virt_x < 0 || virt_x >= _width || virt_y < 0 || virt_y >= _height) // _width and _height are defined in the adafruit constructor
+    {                             // Co-ordinates go from 0 to X-1 remember! otherwise they are out of range!
+        coords.x = coords.y = -1; // By defalt use an invalid co-ordinates that will be rejected by updateMatrixDMABuffer
+        return coords;
+    }
+#else
+	
+    if (virt_x < 0 || virt_x >= _virtualResX || virt_y < 0 || virt_y >= _virtualResY) // _width and _height are defined in the adafruit constructor
+    {                             // Co-ordinates go from 0 to X-1 remember! otherwise they are out of range!
+        coords.x = coords.y = -1; // By defalt use an invalid co-ordinates that will be rejected by updateMatrixDMABuffer
+        return coords;
+    }
+	
+#endif
+    
+    // Do we want to rotate?
+    switch (_rotate) {
+      case 0: //no rotation, do nothing
+      break;
+      
+      case (1): //90 degree rotation
+      {
+        int16_t temp_x = virt_x;
+        virt_x = virt_y;
+        virt_y = virtualResY - 1 - temp_x;
+        break;
+      }
+
+      case (2): //180 rotation
+      {
+        virt_x = virtualResX - 1 - virt_x;
+        virt_y = virtualResY - 1 - virt_y;
+        break;
+      }
+
+      case (3): //270 rotation
+      {
+        int16_t temp_x = virt_x;
+        virt_x = virtualResX - 1 - virt_y;
+        virt_y = temp_x;
+        break;
+      }
     }
 
-    // Wait for DMA to complete current frame transmission
-    // Monitors hardware DMA link status to ensure buffer swap is safe
-    inline void waitForDMACompletion() {
-        #if defined (CONFIG_IDF_TARGET_ESP32S2)
-        volatile i2s_dev_t* dev = &I2S0;
-        
-        // The DMA continuously cycles through descriptors
-        // We need to wait for a safe point in the cycle to modify the buffer
-        // Check if DMA is running and wait for stability
-        int attempts = 0;
-        int max_attempts = 100;  // ~100ms timeout
-        
-        while (attempts++ < max_attempts) {
-            // If DMA is running (start=1, stop=0), wait for a stable cycle point
-            if (dev->out_link.start && !dev->out_link.stop) {
-                // DMA is actively running, let it complete current descriptor
-                vTaskDelay(pdMS_TO_TICKS(1));
-            } else {
-                // DMA is stopped or in transition
-                vTaskDelay(pdMS_TO_TICKS(1));
-                return;
+    int row = (virt_y / panelResY); // 0 indexed
+    switch (panel_chain_type)
+    {
+        case (CHAIN_TOP_RIGHT_DOWN):
+        {
+            if ((row % 2) == 1)
+            { // upside down panel
+
+                // Serial.printf("Condition 1, row %d ", row);
+
+                // reversed for the row
+                coords.x = dmaResX - virt_x - (row * virtualResX);
+
+                // y co-ord inverted within the panel
+                coords.y = panelResY - 1 - (virt_y % panelResY);
+            }
+            else
+            {
+                // Serial.printf("Condition 2, row %d ", row);
+                coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+                coords.y = (virt_y % panelResY);
             }
         }
-        #else
-        // For other platforms, use a safe delay
-        vTaskDelay(pdMS_TO_TICKS(2));
-        #endif
-    }
+        break;
 
-    void setBrightness(const uint8_t b) {
-        if (!initialized) {
-            ESP_LOGI("setBrightness()", "Tried to set output brightness before begin()");
-            return;
+        case (CHAIN_TOP_RIGHT_DOWN_ZZ):
+        {
+            //	Right side up. Starting from top right all the way down.
+            //  Connected in a Zig Zag manner = some long ass cables being used potentially
+
+            // Serial.printf("Condition 2, row %d ", row);
+            coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+            coords.y = (virt_y % panelResY);
         }
-        brightness = b;
-        setBrightnessOE(b, 0);
-        if (m_cfg.double_buff) {
-            setBrightnessOE(b, 1);
+        break;
+
+        case (CHAIN_TOP_LEFT_DOWN): // OK -> modulus opposite of CHAIN_TOP_RIGHT_DOWN
+        {
+            if ((row % 2) == 0)
+            { // reversed panel
+
+                // Serial.printf("Condition 1, row %d ", row);
+                coords.x = dmaResX - virt_x - (row * virtualResX);
+
+                // y co-ord inverted within the panel
+                coords.y = panelResY - 1 - (virt_y % panelResY);
+            }
+            else
+            {
+                // Serial.printf("Condition 2, row %d ", row);
+                coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+                coords.y = (virt_y % panelResY);
+            }
         }
-    }
+        break;
 
-    void setPanelBrightness(const uint8_t b) { setBrightness(b); }
-    void setBrightness8(const uint8_t b) { setBrightness(b); }
-    uint8_t setLatBlanking(uint8_t pulses);
-
-    [[nodiscard]] const HUB75_I2S_CFG &getCfg() const noexcept { return m_cfg; }
-
-    inline bool setCfg(const HUB75_I2S_CFG &cfg) {
-        if (initialized) return false;
-
-        m_cfg = cfg;
-        PIXELS_PER_ROW = m_cfg.mx_width * m_cfg.chain_length;
-        ROWS_PER_FRAME = m_cfg.mx_height / MATRIX_ROWS_IN_PARALLEL;
-        MASK_OFFSET = 16 - m_cfg.getPixelColorDepthBits();
-
-        config_set = true;
-        return true;
-    }
-
-    void stopDMAoutput() {
-        resetbuffers();
-        dma_bus.dma_transfer_stop();
-    }
-
-    void resumeDMAoutput() {
-        dma_bus.dma_transfer_start();
-    }
-
-    #define ESP32_I2S_DMA_HAS_GET_LSBMSB
-    int get_lsbMsbTransitionBit() { return lsbMsbTransitionBit; };
-
-protected:
-    void clearFrameBuffer(bool _buff_id);
-    void flushFrameBufferCache(const frameStruct* target_fb);
-    void updateMatrixDMABuffer(uint16_t x, uint16_t y, uint8_t red, uint8_t green, uint8_t blue);
-    void updateMatrixDMABuffer(uint8_t red, uint8_t green, uint8_t blue);
-
-    inline void resetbuffers() {
-        clearFrameBuffer(0);        
-        setBrightnessOE(brightness, 0); 
-
-        if (m_cfg.double_buff) {
-            clearFrameBuffer(1);        
-            setBrightnessOE(brightness, 1);
+        case (CHAIN_TOP_LEFT_DOWN_ZZ):
+        {
+            // Serial.printf("Condition 2, row %d ", row);
+            coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+            coords.y = (virt_y % panelResY);
         }
-    }
+        break;
 
-#ifndef NO_FAST_FUNCTIONS
-    void hlineDMA(int16_t x_coord, int16_t y_coord, int16_t l, uint8_t red, uint8_t green, uint8_t blue);
-    void vlineDMA(int16_t x_coord, int16_t y_coord, int16_t l, uint8_t red, uint8_t green, uint8_t blue);
-    void fillRectDMA(int16_t x_coord, int16_t y_coord, int16_t w, int16_t h, uint8_t r, uint8_t g, uint8_t b);
-#endif
+        case (CHAIN_BOTTOM_LEFT_UP): //
+        {
+            row = vmodule_rows - row - 1;
 
-private:
-    // High-level pipeline routines
-    bool validateConfiguration() const;
-    bool setupDMA(const HUB75_I2S_CFG &opts);
-#ifndef NO_CIE1931
-    void buildBrightnessLUT();
-#endif
+            if ((row % 2) == 1)
+            {
+                // Serial.printf("Condition 1, row %d ", row);
+                coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+                coords.y = (virt_y % panelResY);
+            }
+            else
+            { // inverted panel
 
-    // Private helpers split out from setupDMA
-    bool allocateFrameBuffers(int fbs_required);
-    void calculateRefreshRateAndTransitionBit();
-    [[nodiscard]] int calculateDmaDescriptorCount(int &dma_descs_per_row_all_cdepths, 
-                                                  size_t &last_dma_desc_bytes_all_cdepths, 
-                                                  int &dma_descs_per_row_1cdepth, 
-                                                  size_t &last_dma_desc_bytes_1cdepth) const;
-    void buildDmaDescriptorLinks(int fbs_required, 
-                                 int dma_descs_per_row_all_cdepths, 
-                                 size_t last_dma_desc_bytes_all_cdepths, 
-                                 int dma_descs_per_row_1cdepth, 
-                                 size_t last_dma_desc_bytes_1cdepth);
-    void configureBusParallel16();
-
-    // Private helpers split out from clearFrameBuffer
-    [[nodiscard]] ESP32_I2S_DMA_STORAGE_TYPE calculateRowAddressMask(uint8_t row_idx, ESP32_I2S_DMA_STORAGE_TYPE abcde_mask) const;
-    void applyShiftRegisterLineDecoderFixes(frameStruct* target_fb, uint8_t row_idx);
-    void applyRowControlPulses(frameStruct* target_fb, uint8_t row_idx);
-
-    void shiftDriver(const HUB75_I2S_CFG &opts);
-    void fm6124init(const HUB75_I2S_CFG &_cfg);
-    void dp3246init(const HUB75_I2S_CFG& _cfg);
-    void setBrightnessOE(uint8_t brt, const int _buff_id = 0);
-
-    void transform(int16_t &x, int16_t &y, int16_t &w, int16_t &h) {
-#ifndef NO_GFX
-        int16_t t;
-        switch (rotation) {
-        case 1:
-            t = _height - 1 - y - (h - 1);
-            y = x;
-            x = t;
-            t = h;
-            h = w;
-            w = t;
-            return;
-        case 2:
-            x = _width - 1 - x - (w - 1);
-            y = _height - 1 - y - (h - 1);
-            return;
-        case 3:
-            t = y;
-            y = _width - 1 - x - (w - 1);
-            x = t;
-            t = h;
-            h = w;
-            w = t;
-            return;
+                // Serial.printf("Condition 2, row %d ", row);
+                coords.x = dmaResX - (row * virtualResX) - virt_x;
+                coords.y = panelResY - 1 - (virt_y % panelResY);
+            }
         }
-#endif
+        break;
+
+        case (CHAIN_BOTTOM_LEFT_UP_ZZ): //
+        {
+            row = vmodule_rows - row - 1;
+            // Serial.printf("Condition 1, row %d ", row);
+            coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+            coords.y = (virt_y % panelResY);
+        }
+        break;
+
+        case (CHAIN_BOTTOM_RIGHT_UP): // OK -> modulus opposite of CHAIN_BOTTOM_LEFT_UP
+        {
+            row = vmodule_rows - row - 1;
+
+            if ((row % 2) == 0)
+            { // right side up
+
+                // Serial.printf("Condition 1, row %d ", row);
+                // refersed for the row
+                coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+                coords.y = (virt_y % panelResY);
+            }
+            else
+            { // inverted panel
+
+                // Serial.printf("Condition 2, row %d ", row);
+                coords.x = dmaResX - (row * virtualResX) - virt_x;
+                coords.y = panelResY - 1 - (virt_y % panelResY);
+            }
+        }
+        break;
+
+        case (CHAIN_BOTTOM_RIGHT_UP_ZZ):
+        {
+            //	Right side up. Starting bottom right all the way up.
+            //  Connected in a Zig Zag manner = some long ass cables being used potentially
+
+            row = vmodule_rows - row - 1;
+            // Serial.printf("Condition 2, row %d ", row);
+            coords.x = ((vmodule_rows - (row + 1)) * virtualResX) + virt_x;
+            coords.y = (virt_y % panelResY);
+        }
+        break;
+
+	    // Q: 1 row!? Why?
+        // A: In cases people are only using virtual matrix panel for panels of non-standard scan rates.
+        default: 
+            coords.x = virt_x; coords.y = virt_y; 
+            break;
+            
+    } // end switch
+	
+
+    /* START: Pixel remapping AGAIN to convert TWO parallel scanline output that the
+     *        the underlying hardware library is designed for (because
+     *        there's only 2 x RGB pins... and convert this to 1/4 or something
+     */
+
+    switch (panel_scan_rate) {
+        case FOUR_SCAN_64PX_HIGH:
+            // https://github.com/mrfaptastic/ESP32-HUB75-MatrixPanel-DMA/issues/345#issuecomment-1510401192
+            if ((virt_y & 8) != ((virt_y & 16) >> 1))
+                virt_y = (virt_y & 0b11000) ^ 0b11000 + (virt_y & 0b11100111);
+            // no break, rest of code is the same for 64 and 32px high screens
+        case FOUR_SCAN_32PX_HIGH:
+            /* Convert Real World 'VirtualMatrixPanel' co-ordinates (i.e. Real World pixel you're looking at
+               on the panel or chain of panels, per the chaining configuration) to a 1/8 panels
+               double 'stretched' and 'squished' coordinates which is what needs to be sent from the
+               DMA buffer.
+
+               Note: Look at the FourScanPanel example code and you'll see that the DMA buffer is setup
+               as if the panel is 2 * W and 0.5 * H !
+            */
+
+            if ((coords.y & 8) == 0)
+                // 1st, 3rd 'block' of 8 rows of pixels, offset by panel width in DMA buffer
+                coords.x += ((coords.x / panel_pixel_base) + 1) * panel_pixel_base;
+            else
+                // 2nd, 4th 'block' of 8 rows of pixels, offset by panel width in DMA buffer
+                coords.x += (coords.x / panel_pixel_base) * panel_pixel_base;
+				coords.y = (coords.y  >> 4) * 8 + (coords.y & 0b00000111);
+            break;
+        case FOUR_SCAN_64PX_HIGH_16S:
+            /* 64x64 1/16-scan ("16S") panels. Same 2*W x H/2 DMA trick as
+               above, but the rows are folded in four 16-row blocks instead
+               of 8-row blocks. See doc/FourScan_64x64_16S.md.
+            */
+            if ((coords.y & 16) == 0)
+                coords.x += ((coords.x / panel_pixel_base) + 1) * panel_pixel_base;
+            else
+                coords.x += (coords.x / panel_pixel_base) * panel_pixel_base;
+            coords.y = (coords.y >> 5) * 16 + (coords.y & 0b00001111);
+            break;
+        case FOUR_SCAN_16PX_HIGH:
+            if ((coords.y & 4) == 0)
+                // 1st, 3rd 'block' of 8 rows of pixels, offset by panel width in DMA buffer
+                coords.x += ((coords.x / panel_pixel_base) + 1) * panel_pixel_base;
+            else
+                // 2nd, 4th 'block' of 8 rows of pixels, offset by panel width in DMA buffer
+                coords.x += (coords.x / panel_pixel_base) * panel_pixel_base;
+            coords.y = (coords.y >> 3) * 4 + (coords.y & 0b00000011);
+            break;
+        case FOUR_SCAN_40PX_HIGH:
+            if ((coords.y / 10) % 2 == 0)
+                coords.x += ((coords.x / panel_pixel_base) + 1) * panel_pixel_base;
+            else
+                coords.x += (coords.x / panel_pixel_base) * panel_pixel_base;
+            coords.y = (coords.y / 20) * 10 + (coords.y % 10);
+            break;
+        default:
+            break;
     }
 
-    [[nodiscard]] inline ESP32_I2S_DMA_STORAGE_TYPE* getRowDataPtr(uint8_t row, uint8_t depth) const noexcept {
-        return fb->rowBits[row]->getDataPtr(depth);
-    }
-
-public:
-    int calculated_refresh_rate = 0;
-
-protected:
-    Bus_Parallel16 dma_bus;
-    HUB75_I2S_CFG m_cfg;
-    frameStruct frame_buffer[2];
-    frameStruct *fb = nullptr;
-    volatile int back_buffer_id = 0;      
-    uint16_t PIXELS_PER_ROW = m_cfg.mx_width * m_cfg.chain_length;      
-    uint8_t ROWS_PER_FRAME = m_cfg.mx_height / MATRIX_ROWS_IN_PARALLEL; 
-
-private:
-    int brightness = 128;        
-    int lsbMsbTransitionBit = 0; 
-
-    uint8_t MASK_OFFSET = 16 - m_cfg.getPixelColorDepthBits();
-
-    bool initialized = false;
-    bool config_set = false;
-
-#ifndef NO_CIE1931
-    uint16_t lumConvTab[256] = {};
-#endif
-};
-
-inline void MatrixPanel_I2S_DMA::color565to888(const uint16_t color, uint8_t &r, uint8_t &g, uint8_t &b) {
-    r = (color >> 8) & 0xf8;
-    g = (color >> 3) & 0xfc;
-    b = (color << 3);
-    r |= r >> 5;
-    g |= g >> 6;
-    b |= b >> 5;
+    return coords;
 }
 
-inline void MatrixPanel_I2S_DMA::drawPixel(int16_t x, int16_t y, uint16_t color) {
-    uint8_t r, g, b;
-    color565to888(color, r, g, b);
-    int16_t w = 1, h = 1;
-    transform(x, y, w, h);
-    updateMatrixDMABuffer(x, y, r, g, b);
+inline void VirtualMatrixPanel::drawPixel(int16_t x, int16_t y, uint16_t color)
+{ // adafruit virtual void override
+
+	if (_scale_factor > 1) // only from 2 and beyond
+	{
+		int16_t scaled_x_start_pos = x * _scale_factor;
+		int16_t scaled_y_start_pos = y * _scale_factor;
+		
+		for (int16_t x = 0; x < _scale_factor; x++) {
+			for (int16_t y = 0; y < _scale_factor; y++) {	
+				VirtualCoords result = this->getCoords(scaled_x_start_pos+x, scaled_y_start_pos+y);
+				// Serial.printf("Requested virtual x,y coord (%d, %d), got phyical chain coord of (%d,%d)\u005cn", x,y, coords.x, coords.y);
+				this->display->drawPixel(result.x, result.y, color);
+			}
+		}
+	}
+	else
+	{
+		this->getCoords(x, y);
+		// Serial.printf("Requested virtual x,y coord (%d, %d), got phyical chain coord of (%d,%d)\u005cn", x,y, coords.x, coords.y);
+		this->display->drawPixel(coords.x, coords.y, color);	
+	}
 }
 
-inline void MatrixPanel_I2S_DMA::fillScreen(uint16_t color) {
-    uint8_t r, g, b;
-    color565to888(color, r, g, b);
-    updateMatrixDMABuffer(r, g, b); 
+inline void VirtualMatrixPanel::fillScreen(uint16_t color)
+{ // adafruit virtual void override
+    this->display->fillScreen(color);
 }
 
-inline void MatrixPanel_I2S_DMA::drawPixelRGB888(int16_t x, int16_t y, uint8_t r, uint8_t g, uint8_t b) {
-    int16_t w = 1, h = 1;
-    transform(x, y, w, h);
-    updateMatrixDMABuffer(x, y, r, g, b);
+inline void VirtualMatrixPanel::fillScreenRGB888(uint8_t r, uint8_t g, uint8_t b)
+{
+    this->display->fillScreenRGB888(r, g, b);
 }
 
-inline void MatrixPanel_I2S_DMA::fillScreenRGB888(uint8_t r, uint8_t g, uint8_t b) {
-    updateMatrixDMABuffer(r, g, b); 
+inline void VirtualMatrixPanel::drawPixelRGB888(int16_t x, int16_t y, uint8_t r, uint8_t g, uint8_t b)
+{
+    this->getCoords(x, y);
+    this->display->drawPixelRGB888(coords.x, coords.y, r, g, b);
 }
 
 #ifdef USE_GFX_LITE
-inline void MatrixPanel_I2S_DMA::drawPixel(int16_t x, int16_t y, CRGB color) {
-    int16_t w = 1, h = 1;
-    transform(x, y, w, h);
-    updateMatrixDMABuffer(x, y, color.red, color.green, color.blue);
+// Support for CRGB values provided via FastLED
+inline void VirtualMatrixPanel::drawPixel(int16_t x, int16_t y, CRGB color)
+{
+    this->getCoords(x, y);
+    this->display->drawPixel(coords.x, coords.y, color);
 }
 
-inline void MatrixPanel_I2S_DMA::fillScreen(CRGB color) {
-    updateMatrixDMABuffer(color.red, color.green, color.blue);
+inline void VirtualMatrixPanel::fillScreen(CRGB color)
+{
+    this->display->fillScreen(color);
 }
 #endif
 
-inline uint16_t MatrixPanel_I2S_DMA::color565(uint8_t r, uint8_t g, uint8_t b) {
-    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+inline void VirtualMatrixPanel::setRotation(uint8_t rotate)
+{
+  if(rotate < 4 && rotate >= 0)
+    _rotate = rotate;
+
+  // Change the _width and _height variables used by the underlying adafruit gfx library.
+  // Actual pixel rotation / mapping is done in the getCoords function.
+#ifdef NO_GFX
+    int8_t rotation;
+#endif
+  rotation = (rotate & 3);
+  switch (rotation) {
+  case 0: // nothing
+  case 2: // 180
+	_virtualResX = virtualResX;
+	_virtualResY = virtualResY;
+
+#if !defined NO_GFX	
+    _width = virtualResX; // adafruit base class 
+    _height = virtualResY; // adafruit base class 
+#endif 
+    break;
+  case 1:
+  case 3:
+	_virtualResX = virtualResY;
+	_virtualResY = virtualResX;
+	
+#if !defined NO_GFX		
+    _width = virtualResY; // adafruit base class 
+    _height = virtualResX; // adafruit base class 
+#endif 	
+    break;
+  }
+
+  
 }
+
+inline void VirtualMatrixPanel::setPhysicalPanelScanRate(PANEL_SCAN_RATE rate)
+{
+    panel_scan_rate = rate;
+}
+
+inline void VirtualMatrixPanel::setPhysicalPanelScanRate(PANEL_SCAN_RATE rate, uint8_t pixel_base)
+{
+    panel_scan_rate = rate;
+    panel_pixel_base = pixel_base;
+}
+
+inline void VirtualMatrixPanel::setZoomFactor(int scale)
+{
+  if(scale < 5 && scale > 0)
+	_scale_factor = scale;
+
+}
+
+#ifndef NO_GFX
+inline void VirtualMatrixPanel::drawDisplayTest()
+{
+	// Write to the underlying panels only via the dma_display instance.
+    this->display->setFont(&FreeSansBold12pt7b);
+    this->display->setTextColor(this->display->color565(255, 255, 0));
+    this->display->setTextSize(1);
+
+    for (int panel = 0; panel < vmodule_cols * vmodule_rows; panel++)
+    {
+        int top_left_x = (panel == 0) ? 0 : (panel * panelResX);
+        this->display->drawRect(top_left_x, 0, panelResX, panelResY, this->display->color565(0, 255, 0));
+        this->display->setCursor((panel * panelResX) + 2, panelResY - 4);
+        this->display->print((vmodule_cols * vmodule_rows) - panel);
+    }
+}
+#endif
+
 
 #endif
